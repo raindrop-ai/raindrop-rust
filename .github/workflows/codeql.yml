@@ -81,7 +81,22 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          run_started_at="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '.run_started_at')"
+          run_started_at=""
+          for attempt in 1 2 3; do
+            if run_started_at="$(timeout 30 gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '.run_started_at')"; then
+              break
+            fi
+            run_started_at=""
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((2 ** attempt))"
+            fi
+          done
+          if [ -z "$run_started_at" ]; then
+            echo "::warning::CodeQL run lookup failed; no alerts will be relayed"
+            printf '[]\n' > alerts.json
+            echo "count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "Run started at ${run_started_at}; commit ${HEAD_SHA}"
 
           gh api --paginate -X GET "repos/${REPO}/code-scanning/alerts" \
@@ -119,16 +134,38 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          run_started_at="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '.run_started_at')"
-          prior_categories="$(gh api --paginate -X GET "repos/${REPO}/code-scanning/analyses" \
-            -f ref="refs/heads/${DEFAULT_BRANCH}" -f tool_name=CodeQL -f per_page=100 \
-            | jq -sc --arg since "$run_started_at" '
-              [ .[][]
-                | select((.analysis_key // "") | startswith(".github/workflows/codeql.yml"))
-                | select(.created_at < $since)
-                | .category
-                | select(type == "string" and length > 0)
-              ] | unique')"
+          prior_categories=""
+          if run_started_at="$(timeout 30 gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '.run_started_at')"; then
+            for attempt in 1 2 3; do
+              if analyses="$(timeout 30 gh api -X GET "repos/${REPO}/code-scanning/analyses" \
+                -f ref="refs/heads/${DEFAULT_BRANCH}" -f tool_name=CodeQL -f per_page=100 \
+                | jq -c --arg since "$run_started_at" '{
+                    full_page: (length == 100),
+                    prior_categories: ([ .[]
+                      | select((.analysis_key // "") | startswith(".github/workflows/codeql.yml"))
+                      | select(.created_at < $since)
+                      | .category
+                      | select(type == "string" and length > 0)
+                    ] | unique)
+                  }')"; then
+                if [ "$(jq -r '.full_page' <<< "$analyses")" = true ]; then
+                  echo "::notice::CodeQL baselining skipped because history exceeds one page"
+                  prior_categories="$(jq -c 'map(.category) | unique' alerts.json)"
+                else
+                  prior_categories="$(jq -c '.prior_categories' <<< "$analyses")"
+                fi
+                break
+              fi
+              prior_categories=""
+              if [ "$attempt" -lt 3 ]; then
+                sleep "$((2 ** attempt))"
+              fi
+            done
+          fi
+          if [ -z "$prior_categories" ]; then
+            echo "::warning::CodeQL analyses lookup failed; relaying collected alerts without baseline filtering"
+            prior_categories="$(jq -c 'map(.category) | unique' alerts.json)"
+          fi
           baselined="$(jq --argjson prior "$prior_categories" '
             [.[] | select(.category as $category | $prior | index($category) | not)]
           ' alerts.json)"
