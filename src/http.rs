@@ -11,6 +11,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
+use crate::credentials::Credential;
 use crate::error::Error;
 
 /// Per-request timeout for fire-and-forget local Workshop mirror POSTs. Short
@@ -169,7 +170,7 @@ pub(crate) fn report_ingest_response(path: &str, body: &str) {
 #[derive(Clone)]
 pub(crate) struct TransportConfig {
     pub base_url: String,
-    pub write_key: String,
+    pub credential: Credential,
     /// Validated project slug. When `Some`, every outbound request carries an
     /// `X-Raindrop-Project-Id` header so the backend routes telemetry to that
     /// project; when `None`, no header is sent and the backend uses the org's
@@ -279,7 +280,7 @@ impl RetryingHttpClient {
             self.spawn_local_mirror(local_url.clone(), path.to_string(), payload.clone());
         }
 
-        if self.cfg.write_key.is_empty() {
+        if !self.cfg.credential.is_configured() {
             return Ok(());
         }
 
@@ -325,10 +326,44 @@ impl RetryingHttpClient {
                 attempt_timeout = attempt_timeout.min(left);
             }
 
+            let write_key = match &self.cfg.credential {
+                Credential::Static(key) => key.clone(),
+                Credential::Provider(provider) => {
+                    let resolved = match remaining() {
+                        Some(left) => {
+                            match tokio::time::timeout(left, provider.write_key()).await {
+                                Ok(resolved) => resolved,
+                                Err(_) => return Err(SendFailure::Unsent),
+                            }
+                        }
+                        None => provider.write_key().await,
+                    };
+                    match resolved {
+                        Ok(key) if !key.trim().is_empty() => key.trim().to_string(),
+                        Ok(_) => {
+                            last_err = Some(Error::Credential(
+                                "write key provider returned an empty credential".into(),
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            last_err = Some(Error::Credential(err.to_string()));
+                            continue;
+                        }
+                    }
+                }
+            };
+            if let Some(left) = remaining() {
+                if left.is_zero() {
+                    return Err(SendFailure::Unsent);
+                }
+                attempt_timeout = attempt_timeout.min(left);
+            }
+
             let mut req = self
                 .http
                 .post(&url)
-                .header("Authorization", format!("Bearer {}", self.cfg.write_key))
+                .header("Authorization", format!("Bearer {}", write_key))
                 .header("Content-Type", "application/json")
                 .timeout(attempt_timeout)
                 .body(payload.clone());
@@ -391,7 +426,7 @@ impl RetryingHttpClient {
 
     fn spawn_local_mirror(&self, base_url: String, path: String, payload: Vec<u8>) {
         let http = self.http.clone();
-        let write_key = self.cfg.write_key.clone();
+        let write_key = self.cfg.credential.static_key().map(str::to_string);
         let project_id = self.cfg.project_id.clone();
         let debug = self.cfg.debug;
         let task = tokio::spawn(async move {
@@ -401,7 +436,7 @@ impl RetryingHttpClient {
                 .header("Content-Type", "application/json")
                 .body(payload)
                 .timeout(LOCAL_MIRROR_TIMEOUT);
-            if !write_key.is_empty() {
+            if let Some(write_key) = &write_key {
                 req = req.header("Authorization", format!("Bearer {}", write_key));
             }
             if let Some(project_id) = &project_id {

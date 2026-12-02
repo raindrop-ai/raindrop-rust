@@ -13,6 +13,7 @@ use crate::app_git::{
     AppGitOperationRegistry, AppGitProvider, AppGitSnapshot,
 };
 use crate::buffer::{EventBuffer, EventPatch};
+use crate::credentials::{Credential, WriteKeyProvider};
 use crate::error::{Error, Result};
 use crate::events::{
     AiEvent, BeginOptions, Event, FinishOptions, Interaction, PatchOptions, ResumeOptions,
@@ -100,7 +101,7 @@ pub struct Client {
 /// Builder for [`Client`]. Construct via [`Client::builder`].
 #[derive(Debug, Clone)]
 pub struct ClientBuilder {
-    write_key: String,
+    credential: Credential,
     endpoint: String,
     project_id: Option<String>,
     local_workshop_url_config: LocalWorkshopUrlConfig,
@@ -129,7 +130,7 @@ pub struct ClientBuilder {
 impl Default for ClientBuilder {
     fn default() -> Self {
         Self {
-            write_key: String::new(),
+            credential: Credential::default(),
             endpoint: crate::DEFAULT_ENDPOINT.to_string(),
             project_id: None,
             local_workshop_url_config: LocalWorkshopUrlConfig::Inherit,
@@ -159,8 +160,30 @@ impl Default for ClientBuilder {
 
 impl ClientBuilder {
     /// Set the write key. If empty, the client runs in disabled (no-op) mode.
+    /// Replaces any [`write_key_provider`](Self::write_key_provider).
     pub fn write_key(mut self, write_key: impl Into<String>) -> Self {
-        self.write_key = write_key.into().trim().to_string();
+        self.credential = Credential::Static(write_key.into().trim().to_string());
+        self
+    }
+
+    /// Authenticate with a credential resolved before every request instead
+    /// of a static write key, for short-lived credentials such as Vercel
+    /// resource tokens. Replaces any [`write_key`](Self::write_key).
+    ///
+    /// Accepts an async closure returning `Result<String, E>`, or any
+    /// [`WriteKeyProvider`]:
+    ///
+    /// ```no_run
+    /// # fn run() -> raindrop::Result<()> {
+    /// let client = raindrop::Client::builder()
+    ///     .write_key_provider(|| async { Ok::<_, std::io::Error>(fetch_token()) })
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// # fn fetch_token() -> String { String::new() }
+    /// ```
+    pub fn write_key_provider(mut self, provider: impl WriteKeyProvider) -> Self {
+        self.credential = Credential::Provider(Arc::new(provider));
         self
     }
 
@@ -365,7 +388,7 @@ impl ClientBuilder {
             &self.local_workshop_url_config,
             self.auto_detect_local_workshop,
         );
-        let has_write_key = !self.write_key.is_empty();
+        let has_write_key = self.credential.is_configured();
         let enabled = has_write_key || local_workshop_url.is_some();
 
         let http = match self.http_client {
@@ -380,7 +403,7 @@ impl ClientBuilder {
         let transport = RetryingHttpClient::new(
             TransportConfig {
                 base_url: endpoint,
-                write_key: self.write_key,
+                credential: self.credential,
                 project_id,
                 local_workshop_url,
                 max_attempts: self.max_attempts,

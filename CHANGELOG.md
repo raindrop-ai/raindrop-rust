@@ -2,6 +2,24 @@
 
 All notable changes to this crate are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning follows [SemVer](https://semver.org).
 
+## [Unreleased]
+
+### Added
+
+- **`ClientBuilder::write_key_provider`** authenticates with a credential
+  resolved before every request instead of a static write key: an async
+  closure returning `Result<String, E>`, or any `WriteKeyProvider`. A failure
+  is retried like a network error (`Error::Credential`), and the credential is
+  never logged.
+- **`vercel` feature:** `raindrop::vercel::IntegrationToken` mints and caches
+  short-lived Vercel resource tokens, like `getIntegrationToken` in
+  `@vercel/integrations`, so Rust functions on Vercel can send to a Raindrop
+  resource without `RAINDROP_WRITE_KEY`.
+
+### Changed
+
+- `ClientBuilder`'s `Debug` output no longer shows the write key.
+
 ## [0.0.10] - 2026-11-12
 
 Brings the SDK in line with the cross-SDK behaviour contract checked by the

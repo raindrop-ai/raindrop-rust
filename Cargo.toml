@@ -24,6 +24,8 @@ path = "src/lib.rs"
 default = ["rustls-tls"]
 rustls-tls = ["reqwest/rustls"]
 native-tls = ["reqwest/native-tls"]
+# Mint short-lived Vercel resource tokens (`raindrop::vercel`).
+vercel = []
 
 [dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
