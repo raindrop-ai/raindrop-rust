@@ -4,6 +4,8 @@ All notable changes to this crate are documented here. Format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.0.11] - 2026-12-02
+
 ### Added
 
 - **`ClientBuilder::write_key_provider`** authenticates with a credential
@@ -277,7 +279,9 @@ Initial **beta** release. The wire contract against the Raindrop ingestion API i
 - No client-side PII redaction (Python's `set_redact_pii` and JS's `redactPii` have no Rust equivalent yet).
 - No local-debugger mirroring (no `RAINDROP_LOCAL_DEBUGGER` support).
 
-[Unreleased]: https://github.com/raindrop-ai/raindrop-rust/compare/v0.0.8...HEAD
+[Unreleased]: https://github.com/raindrop-ai/raindrop-rust/compare/v0.0.11...HEAD
+[0.0.11]: https://github.com/raindrop-ai/raindrop-rust/compare/v0.0.10...v0.0.11
+[0.0.10]: https://github.com/raindrop-ai/raindrop-rust/compare/v0.0.9...v0.0.10
 [0.0.8]: https://github.com/raindrop-ai/raindrop-rust/compare/v0.0.7...v0.0.8
 [0.0.7]: https://github.com/raindrop-ai/raindrop-rust/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/raindrop-ai/raindrop-rust/compare/v0.0.5...v0.0.6
