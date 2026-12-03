@@ -23,10 +23,10 @@
 #
 # ── Harness access + fork-safety ─────────────────────────────────────────────
 # invisible-tools/raindrop-sdk-harness is a PRIVATE repo in a different org, so
-# the default GITHUB_TOKEN (scoped to this repo) cannot check it out. Provide a
-# read-only token (fine-grained PAT or GitHub App) with Contents:read on the
-# harness as the HARNESS_READ_TOKEN secret. If the harness is instead made
-# public, the default token suffices and no secret is needed.
+# the default GITHUB_TOKEN (scoped to this repo) cannot check it out. Each job
+# mints a short-lived (1h) token from the raindrop-harness-reader GitHub App
+# (org variable HARNESS_READER_APP_CLIENT_ID + org secret
+# HARNESS_READER_APP_PRIVATE_KEY), scoped to Contents:read on the harness only.
 #
 # GitHub does not expose secrets to workflows triggered by *forked* PRs, so a
 # fork can never read the private harness (or the prod credentials). To stay
@@ -89,24 +89,23 @@ jobs:
     steps:
       - name: Gate (fork-safety)
         id: gate
-        # Scope the PAT to this step only (the harness checkout receives it
-        # separately via with.token) so npm/cargo/server steps never inherit
-        # it. Surfaced as an env var because secrets cannot be referenced
-        # directly in step `if:` conditions.
+        # Only a presence boolean is exposed here, never the App private key
+        # itself (it is passed solely to the token-mint action). Surfaced as an
+        # env var because secrets cannot be referenced directly in step `if:`
+        # conditions.
         env:
-          HARNESS_READ_TOKEN: ${{ secrets.HARNESS_READ_TOKEN }}
+          HARNESS_KEY_PRESENT: ${{ secrets.HARNESS_READER_APP_PRIVATE_KEY != '' }}
         run: |
-          # Run when either a harness read token is available, or this is a
-          # same-repo PR (where the default token can read a public harness and
-          # a configured HARNESS_READ_TOKEN can read a private one). Forked PRs
-          # get no secrets, so a private harness is unreachable — skip loudly.
-          if [ -n "$HARNESS_READ_TOKEN" ] || \
+          # Run when either the harness reader App key is available, or this is
+          # a same-repo PR (where the org secret is configured). Forked PRs get
+          # no secrets, so a private harness is unreachable — skip loudly.
+          if [ "$HARNESS_KEY_PRESENT" = "true" ] || \
              [ "${{ github.event.pull_request.head.repo.fork }}" != "true" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "conformance fault lane will run"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Forked PR without HARNESS_READ_TOKEN: the private harness repo cannot be checked out from a fork. Skipping the conformance fault lane (loud skip, not a failure)."
+            echo "::warning::Forked PR without HARNESS_READER_APP_PRIVATE_KEY: the private harness repo cannot be checked out from a fork. Skipping the conformance fault lane (loud skip, not a failure)."
           fi
 
       - name: Checkout raindrop-rust
@@ -115,6 +114,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Mint harness read token
+        id: harness-token
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.HARNESS_READER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HARNESS_READER_APP_PRIVATE_KEY }}
+          owner: invisible-tools
+          repositories: raindrop-sdk-harness
+          permission-contents: read
+
       - name: Checkout harness (pinned)
         if: steps.gate.outputs.run == 'true'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -122,10 +132,9 @@ jobs:
           repository: ${{ env.HARNESS_REPO }}
           ref: ${{ env.HARNESS_REF }}
           path: harness
-          # Prefer the read-only harness token; fall back to the default token,
-          # which is sufficient only if the harness is (or becomes) public.
-          token: ${{ secrets.HARNESS_READ_TOKEN || github.token }}
-          # Do not write the PAT into harness/.git/config — later steps in this
+          # Short-lived (1h) read-only token minted above.
+          token: ${{ steps.harness-token.outputs.token }}
+          # Do not write the token into harness/.git/config — later steps in this
           # job (npm, cargo) would otherwise be able to read it. We only need a
           # one-shot read-only checkout, never subsequent authed git ops.
           persist-credentials: false
@@ -217,7 +226,7 @@ jobs:
             echo "## Conformance — fault lane"
             echo
             if [ "${{ steps.gate.outputs.run }}" != "true" ]; then
-              echo "- Result: **SKIPPED** — forked PR without \`HARNESS_READ_TOKEN\`; the private harness is unreachable from forks (fork-safe, non-blocking)."
+              echo "- Result: **SKIPPED** — forked PR without \`HARNESS_READER_APP_PRIVATE_KEY\`; the private harness is unreachable from forks (fork-safe, non-blocking)."
               exit 0
             fi
             code="${{ steps.runner.outputs.exit_code }}"
@@ -255,24 +264,25 @@ jobs:
     steps:
       - name: Gate (secrets + fork-safety)
         id: gate
-        # The prod lane needs the harness read token AND the Raindrop write /
+        # The prod lane needs the harness reader App key AND the Raindrop write /
         # query credentials. Forked PRs get no secrets, so this naturally skips
         # loudly there; same-repo PRs run once the org secrets exist. Scoped to
         # this step so downstream steps don't inherit the credentials (they get
-        # them explicitly on the steps that need them).
+        # them explicitly on the steps that need them). Only a presence boolean
+        # is exposed for the App private key, never the key itself.
         env:
-          HARNESS_READ_TOKEN: ${{ secrets.HARNESS_READ_TOKEN }}
+          HARNESS_KEY_PRESENT: ${{ secrets.HARNESS_READER_APP_PRIVATE_KEY != '' }}
           RAINDROP_WRITE_KEY: ${{ secrets.RAINDROP_WRITE_KEY }}
           RAINDROP_QUERY_API_KEY: ${{ secrets.RAINDROP_QUERY_API_KEY }}
         run: |
-          if [ -n "$HARNESS_READ_TOKEN" ] && \
+          if [ "$HARNESS_KEY_PRESENT" = "true" ] && \
              [ -n "$RAINDROP_WRITE_KEY" ] && \
              [ -n "$RAINDROP_QUERY_API_KEY" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "conformance prod lane will run"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Prod lane requires HARNESS_READ_TOKEN + RAINDROP_WRITE_KEY + RAINDROP_QUERY_API_KEY; one or more is unavailable (e.g. a forked PR gets no secrets). Skipping the conformance prod lane (loud skip, not a failure)."
+            echo "::warning::Prod lane requires HARNESS_READER_APP_PRIVATE_KEY + RAINDROP_WRITE_KEY + RAINDROP_QUERY_API_KEY; one or more is unavailable (e.g. a forked PR gets no secrets). Skipping the conformance prod lane (loud skip, not a failure)."
           fi
 
       - name: Checkout raindrop-rust
@@ -281,6 +291,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Mint harness read token
+        id: harness-token
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.HARNESS_READER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HARNESS_READER_APP_PRIVATE_KEY }}
+          owner: invisible-tools
+          repositories: raindrop-sdk-harness
+          permission-contents: read
+
       - name: Checkout harness (pinned)
         if: steps.gate.outputs.run == 'true'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -288,8 +309,8 @@ jobs:
           repository: ${{ env.HARNESS_REPO }}
           ref: ${{ env.HARNESS_REF }}
           path: harness
-          token: ${{ secrets.HARNESS_READ_TOKEN || github.token }}
-          # Do not persist the PAT into harness/.git/config (see fault lane).
+          token: ${{ steps.harness-token.outputs.token }}
+          # Do not persist the token into harness/.git/config (see fault lane).
           persist-credentials: false
 
       - name: Set up Node
