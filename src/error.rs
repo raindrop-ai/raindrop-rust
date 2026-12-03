@@ -42,6 +42,11 @@ pub enum Error {
     /// Configuration error.
     #[error("raindrop: config error: {0}")]
     Config(String),
+
+    /// The [`WriteKeyProvider`](crate::WriteKeyProvider) returned an error or
+    /// an empty credential. Retried like a network error.
+    #[error("raindrop: write key provider failed: {0}")]
+    Credential(String),
 }
 
 impl From<reqwest::Error> for Error {

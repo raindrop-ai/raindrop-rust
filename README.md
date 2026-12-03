@@ -391,6 +391,44 @@ delivered: it is logged and dropped, but not reported as a flush error.
 `close()` uses the same deadline, drops whatever is still unsent when it
 passes (with a warning), and returns `Ok(())`.
 
+## Vercel resource tokens
+
+On Vercel, a Raindrop resource from the Marketplace can authenticate with short-lived resource tokens instead of `RAINDROP_WRITE_KEY`; a resource that accepts tokens only has no write key. Enable the `vercel` feature and hand the client an `IntegrationToken` (the Rust counterpart of `getIntegrationToken` in `@vercel/integrations`):
+
+```toml
+# Follows main until the next tagged release includes the feature.
+raindrop-ai = { git = "https://github.com/raindrop-ai/raindrop-rust", features = ["vercel"] }
+```
+
+```rust
+use raindrop::vercel::IntegrationToken;
+
+let tokens = IntegrationToken::new("raindrop");
+let client = raindrop::Client::builder()
+    .write_key_provider(tokens.clone())
+    .build()?;
+
+// In each request handler, before tracking: Vercel sends the deployment's
+// OIDC token in the `x-vercel-oidc-token` header.
+tokens.observe_headers(req.headers());
+```
+
+Tokens are minted with that OIDC token (or `VERCEL_OIDC_TOKEN`, which `vercel env pull` writes for local runs) and cached in memory until shortly before they expire. To fall back to the write key while Vercel can't issue a token for your team, pass a closure instead:
+
+```rust
+.write_key_provider(move || {
+    let tokens = tokens.clone();
+    async move {
+        match tokens.token().await {
+            Ok(token) => Ok(token),
+            Err(err) => std::env::var("RAINDROP_WRITE_KEY").map_err(|_| err),
+        }
+    }
+})
+```
+
+`write_key_provider` takes any async closure returning `Result<String, E>`, or a `WriteKeyProvider`. The credential is resolved before every request within the request timeout, a failure is retried like a network error, and it is never logged (keep credentials out of a provider's error text).
+
 ## Known Limitations
 
 - **Nested Trace Spans:** The Rust SDK currently provides manual span instrumentation (`start_span`, `start_llm_span`, `start_tool_span`). It does not yet automatically hook into Rust LLM frameworks (like `async-openai` or `langchain-rust`) to produce nested trace spans automatically. You must create spans manually.
@@ -401,6 +439,7 @@ passes (with a warning), and returns `Ok(())`.
 | Builder method           | Default                       | Description                                       |
 | ------------------------ | ----------------------------- | ------------------------------------------------- |
 | `write_key`              | `""`                          | Empty/missing key → SDK is disabled (no-op)       |
+| `write_key_provider`     | —                             | Credential resolved per request, e.g. a Vercel resource token (see [Vercel resource tokens](#vercel-resource-tokens)) |
 | `endpoint`               | `https://api.raindrop.ai/v1/` | Base URL                                          |
 | `project_id`             | `None`                        | Route to a project via `X-Raindrop-Project-Id`    |
 | `debug`                  | `false`                       | Verbose debug logging via `tracing`               |

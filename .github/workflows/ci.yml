@@ -53,7 +53,9 @@ jobs:
             --test hardening \
             --test traces \
             --test transport \
+            --test vercel \
             --test wire_format \
+            --test write_key_provider \
             --verbose
       - name: Build docs
         run: cargo doc --no-deps --all-features

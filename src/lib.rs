@@ -43,6 +43,7 @@
 mod app_git;
 mod buffer;
 mod client;
+mod credentials;
 mod error;
 mod events;
 mod helpers;
@@ -56,9 +57,12 @@ mod subagent;
 mod trace_buffer;
 mod traces;
 mod users;
+#[cfg(feature = "vercel")]
+pub mod vercel;
 
 pub use app_git::AppGitConfig;
 pub use client::{Client, ClientBuilder};
+pub use credentials::{ProviderError, WriteKeyFuture, WriteKeyProvider};
 pub use error::{Error, Result};
 pub use events::{
     AiEvent, Attachment, BeginOptions, Event, FinishOptions, Interaction, PatchOptions,
