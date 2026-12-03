@@ -74,9 +74,9 @@ env:
   CARGO_TERM_COLOR: always
   # invisible-tools/raindrop-sdk-harness — see "Harness pin" in the header.
   HARNESS_REPO: invisible-tools/raindrop-sdk-harness
-  # Head of the write-key-function scenarios (harness PR #129, not merged yet):
-  # repoint to its merge commit on main before this lands.
-  HARNESS_REF: 06333993271a8112685c9cbd9b065257c382b286
+  # Final head of the write-key-function scenarios (harness PR #129, not merged
+  # yet): repoint to its merge commit on main before this lands.
+  HARNESS_REF: cfde4040bd9926c03f24241d8fe7d790c84d24e6
   SERVER_URL: http://127.0.0.1:8787
   # Driver binary produced by `cargo build --manifest-path conformance/Cargo.toml`.
   # conformance/ is a standalone bin crate outside the workspace that depends on
