@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
@@ -36,7 +37,7 @@ use raindrop::{
     ToolOptions, TrackToolOptions, User,
 };
 
-const DRIVER_VERSION: &str = "1.2.0";
+const DRIVER_VERSION: &str = "1.3.0";
 const PROTOCOL: u64 = 1;
 const SDK_NAME: &str = "raindrop-rust";
 
@@ -62,6 +63,9 @@ const SDK_NAME: &str = "raindrop-rust";
 ///   `Interaction::track_tool` with `Span::from_saved_ids` as the parent.
 /// * `subagents.detached_dispatch` / `subagents.detached_child` —
 ///   `Interaction::subagent` and `Client::resume_subagent`.
+/// * `auth.write_key_function` — `ClientBuilder::write_key_provider`: the
+///   driver's provider returns `init.write_key_function`'s token (or an
+///   error, with `throws`) until a `set_write_key` step changes it.
 const CAPABILITIES: &[&str] = &[
     "app_git.config",
     "app_git.environment",
@@ -78,6 +82,7 @@ const CAPABILITIES: &[&str] = &[
     "traces.span_parent",
     "subagents.detached_dispatch",
     "subagents.detached_child",
+    "auth.write_key_function",
     // init.flush_timeout_ms -> ClientBuilder::flush_timeout, the one
     // flush()/close() deadline (CONTRACT 1.2.1).
     "lifecycle.flush_timeout",
@@ -225,10 +230,36 @@ fn attachments(args: &Map<String, Value>, step: &str) -> Result<Vec<Attachment>,
     Ok(out)
 }
 
+/// What the `init.write_key_function` provider returns right now.
+#[derive(Clone)]
+enum WriteKeySpec {
+    Token(String),
+    Throws,
+}
+
+/// `{token}` or `{throws: true}`, from `init.write_key_function` or a
+/// `set_write_key` step (`client` names the handle and is ignored).
+fn write_key_spec(value: &Value, step: &str) -> Result<WriteKeySpec, Failure> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| Failure(format!("{step}: expected {{token}} or {{throws: true}}")))?;
+    if obj.get("throws").and_then(Value::as_bool) == Some(true) {
+        return Ok(WriteKeySpec::Throws);
+    }
+    match obj.get("token").and_then(Value::as_str) {
+        Some(token) if !token.trim().is_empty() => Ok(WriteKeySpec::Token(token.to_string())),
+        _ => Err(Failure(format!(
+            "{step}: expected a non-empty `token` or `throws: true`"
+        ))),
+    }
+}
+
 /// Owns the single SDK client and (at most one) open interaction binding.
 #[derive(Default)]
 struct Driver {
     client: Option<Client>,
+    /// Set when `init` hands the SDK a write-key function.
+    write_key_spec: Option<Arc<Mutex<WriteKeySpec>>>,
     interaction: Option<Interaction>,
     /// Carriers from `dispatch_subagent`, by child event id.
     carriers: BTreeMap<String, BTreeMap<String, String>>,
@@ -258,6 +289,7 @@ impl Driver {
             "signal" => self.step_signal(&args).await.map_err(StepError::from),
             "flush" => self.step_flush().await.map_err(StepError::from),
             "close" => self.step_close().await.map_err(StepError::from),
+            "set_write_key" => self.step_set_write_key(&args).map_err(StepError::from),
             "wait" => step_wait(&args).await.map_err(StepError::from),
             // Anything unknown takes the exit-3 unsupported path.
             other => Err(Unsupported(other.to_string()).into()),
@@ -277,23 +309,41 @@ impl Driver {
                 "RAINDROP_SINK_URL is required: refusing to run against the SDK's default production endpoint".to_string(),
             ));
         }
-        let write_key = std::env::var("RAINDROP_WRITE_KEY").unwrap_or_default();
-        let write_key = write_key.trim().to_string();
-        // An empty write key + disable_local_workshop() yields a disabled
-        // client: every step "succeeds" while nothing ships — a silent
-        // no-op run that would record zero requests. Hard config error.
-        if write_key.is_empty() {
-            return Err(Failure(
-                "RAINDROP_WRITE_KEY is required: an empty key builds a disabled client and the run becomes a silent no-op".to_string(),
-            ));
+        // The driver must talk only to the harness-provided sink; never mirror
+        // to a developer-machine Workshop daemon (env var or TCP probe) during
+        // a conformance run.
+        let mut builder = Client::builder().disable_local_workshop();
+        if let Some(raw) = args.get("write_key_function") {
+            // The key comes from a function the SDK calls for every request;
+            // the environment's write key is never used.
+            let spec = Arc::new(Mutex::new(write_key_spec(raw, "init.write_key_function")?));
+            let current = Arc::clone(&spec);
+            builder = builder.write_key_provider(move || {
+                let spec = current
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or(WriteKeySpec::Throws);
+                async move {
+                    match spec {
+                        WriteKeySpec::Token(token) => Ok(token),
+                        WriteKeySpec::Throws => Err("write key function failed".to_string()),
+                    }
+                }
+            });
+            self.write_key_spec = Some(spec);
+        } else {
+            let write_key = std::env::var("RAINDROP_WRITE_KEY").unwrap_or_default();
+            let write_key = write_key.trim().to_string();
+            // An empty write key + disable_local_workshop() yields a disabled
+            // client: every step "succeeds" while nothing ships — a silent
+            // no-op run that would record zero requests. Hard config error.
+            if write_key.is_empty() {
+                return Err(Failure(
+                    "RAINDROP_WRITE_KEY is required: an empty key builds a disabled client and the run becomes a silent no-op".to_string(),
+                ));
+            }
+            builder = builder.write_key(write_key);
         }
-
-        let mut builder = Client::builder()
-            .write_key(write_key)
-            // The driver must talk only to the harness-provided sink; never
-            // mirror to a developer-machine Workshop daemon (env var or TCP
-            // probe) during a conformance run.
-            .disable_local_workshop();
         builder = builder.endpoint(format!("{sink_url}/v1/"));
         if let Ok(project_id) = std::env::var("RAINDROP_PROJECT_ID") {
             if !project_id.trim().is_empty() {
@@ -313,6 +363,20 @@ impl Driver {
             .build()
             .map_err(|e| Failure(format!("init: cannot build client: {e}")))?;
         self.client = Some(client);
+        Ok(())
+    }
+
+    /// A token rotation: the write-key function returns this from now on.
+    fn step_set_write_key(&self, args: &Map<String, Value>) -> Result<(), Failure> {
+        let spec = self.write_key_spec.as_ref().ok_or_else(|| {
+            Failure("set_write_key: init did not pass a write_key_function".into())
+        })?;
+        let mut args = args.clone();
+        args.remove("client");
+        let next = write_key_spec(&Value::Object(args), "set_write_key")?;
+        *spec
+            .lock()
+            .map_err(|_| Failure("set_write_key: key state poisoned".into()))? = next;
         Ok(())
     }
 
