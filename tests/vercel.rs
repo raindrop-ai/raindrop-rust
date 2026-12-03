@@ -220,6 +220,53 @@ async fn empty_resource_is_rejected_without_a_request() {
     assert_eq!(mint_count(&server).await, 0);
 }
 
+#[tokio::test]
+async fn concurrent_callers_share_a_failed_mint_and_the_next_call_retries() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(MINT_PATH))
+        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_millis(200)))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(MINT_PATH))
+        .respond_with(minted("tok-recovered", 900))
+        .mount(&server)
+        .await;
+
+    let tokens = tokens(&server);
+    let handles: Vec<_> = (0..10)
+        .map(|_| {
+            let t = tokens.clone();
+            tokio::spawn(async move { t.token().await })
+        })
+        .collect();
+    for handle in handles {
+        let err = handle.await.unwrap().unwrap_err();
+        assert_eq!((err.status(), err.code()), (Some(503), "request_failed"));
+    }
+    assert_eq!(mint_count(&server).await, 1, "waiters share the failure");
+    assert_eq!(tokens.token().await.unwrap(), "tok-recovered");
+    assert_eq!(mint_count(&server).await, 2);
+}
+
+#[tokio::test]
+async fn error_messages_never_echo_the_oidc_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(MINT_PATH))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": { "code": "forbidden", "message": "token oidc-abc is not a deployment token" }
+        })))
+        .mount(&server)
+        .await;
+    let err = tokens(&server).token().await.unwrap_err();
+    assert_eq!(err.code(), "forbidden");
+    assert_eq!(err.message(), "token <redacted> is not a deployment token");
+    assert!(!format!("{err} {err:?}").contains("oidc-abc"));
+}
+
 /// The only test that reads or changes the OIDC environment variables.
 #[tokio::test]
 async fn falls_back_to_the_token_file_then_the_environment() {
@@ -263,6 +310,17 @@ async fn falls_back_to_the_token_file_then_the_environment() {
     std::env::remove_var("VERCEL_OIDC_TOKEN_FILE");
     let _ = std::fs::remove_file(&file);
     assert_eq!(fresh().token().await.unwrap(), "tok-env");
+
+    // A request without the header drops a stored header token.
+    let tokens = fresh();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-vercel-oidc-token",
+        HeaderValue::from_static("oidc-stale"),
+    );
+    tokens.observe_headers(&headers);
+    tokens.observe_headers(&HeaderMap::new());
+    assert_eq!(tokens.token().await.unwrap(), "tok-env");
     std::env::remove_var("VERCEL_OIDC_TOKEN");
 }
 

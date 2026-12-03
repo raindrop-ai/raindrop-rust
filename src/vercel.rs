@@ -29,11 +29,11 @@
 //! request, and failures are not cached.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use reqwest::header::{HeaderMap, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE, USER_AGENT};
 use serde_json::Value;
 
 use crate::credentials::{WriteKeyFuture, WriteKeyProvider};
@@ -139,10 +139,12 @@ impl IntegrationTokenBuilder {
                 role: self.role,
                 team_id: self.team_id,
                 api_base_url: self.api_base_url,
-                http: self.http.unwrap_or_default(),
+                http: self.http.map(OnceLock::from).unwrap_or_default(),
                 oidc_token: StdMutex::new(None),
                 cached: StdMutex::new(None),
                 mint_lock: tokio::sync::Mutex::new(()),
+                mints: AtomicU64::new(0),
+                last_mint: StdMutex::new(None),
                 refreshing: AtomicBool::new(false),
             }),
         }
@@ -161,10 +163,14 @@ struct Inner {
     role: Option<String>,
     team_id: Option<String>,
     api_base_url: String,
-    http: reqwest::Client,
+    /// Built on first use, so building an `IntegrationToken` can't fail.
+    http: OnceLock<reqwest::Client>,
     oidc_token: StdMutex<Option<String>>,
     cached: StdMutex<Option<Cached>>,
     mint_lock: tokio::sync::Mutex<()>,
+    /// Finished mints, so callers that waited on one share its result.
+    mints: AtomicU64,
+    last_mint: StdMutex<Option<Result<String, IntegrationTokenError>>>,
     refreshing: AtomicBool,
 }
 
@@ -202,10 +208,17 @@ impl IntegrationToken {
     }
 
     /// Take the deployment's OIDC token from a request's `x-vercel-oidc-token`
-    /// header, if present.
+    /// header. A request without one clears the stored token, so the
+    /// environment is used again.
     pub fn observe_headers(&self, headers: &HeaderMap) {
-        if let Some(token) = headers.get(OIDC_HEADER).and_then(|v| v.to_str().ok()) {
-            self.set_oidc_token(token);
+        match headers
+            .get(OIDC_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            Some(token) => self.set_oidc_token(token),
+            None => *lock(&self.inner.oidc_token) = None,
         }
     }
 
@@ -237,14 +250,21 @@ impl IntegrationToken {
                 return Ok(cached.token);
             }
         }
+        let seen = self.inner.mints.load(Ordering::Acquire);
         let _mint = self.inner.mint_lock.lock().await;
-        // Another caller may have minted while this one waited.
+        // A mint finished while this caller waited: share its result, success
+        // or failure, like concurrent callers of `getIntegrationToken`.
+        if self.inner.mints.load(Ordering::Acquire) != seen {
+            if let Some(result) = lock(&self.inner.last_mint).clone() {
+                return result;
+            }
+        }
         if let Some(cached) = self.inner.cached() {
             if cached.expires_at.saturating_duration_since(Instant::now()) > REFRESH_BEFORE_EXPIRY {
                 return Ok(cached.token);
             }
         }
-        self.inner.mint().await
+        self.inner.mint_and_record().await
     }
 
     fn refresh_in_background(&self) {
@@ -256,23 +276,30 @@ impl IntegrationToken {
         }
         let inner = Arc::clone(&self.inner);
         runtime.spawn(async move {
-            {
-                let _mint = inner.mint_lock.lock().await;
-                let fresh = inner.cached().is_some_and(|c| {
-                    c.expires_at.saturating_duration_since(Instant::now())
-                        > BACKGROUND_REFRESH_BEFORE_EXPIRY
-                });
-                if !fresh {
-                    if let Err(err) = inner.mint().await {
-                        tracing::debug!(
-                            code = err.code(),
-                            "raindrop: background token refresh failed"
-                        );
-                    }
+            // Clears the flag even if the task is dropped or panics.
+            let _refreshing = RefreshingGuard(&inner.refreshing);
+            let _mint = inner.mint_lock.lock().await;
+            let fresh = inner.cached().is_some_and(|c| {
+                c.expires_at.saturating_duration_since(Instant::now())
+                    > BACKGROUND_REFRESH_BEFORE_EXPIRY
+            });
+            if !fresh {
+                if let Err(err) = inner.mint_and_record().await {
+                    tracing::debug!(
+                        code = err.code(),
+                        "raindrop: background token refresh failed"
+                    );
                 }
             }
-            inner.refreshing.store(false, Ordering::Release);
         });
+    }
+}
+
+struct RefreshingGuard<'a>(&'a AtomicBool);
+
+impl Drop for RefreshingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -285,6 +312,29 @@ impl WriteKeyProvider for IntegrationToken {
 impl Inner {
     fn cached(&self) -> Option<Cached> {
         lock(&self.cached).clone()
+    }
+
+    /// Mint, then publish the result to callers waiting on `mint_lock`. The
+    /// caller holds `mint_lock`.
+    async fn mint_and_record(&self) -> Result<String, IntegrationTokenError> {
+        let result = self.mint().await;
+        *lock(&self.last_mint) = Some(result.clone());
+        self.mints.fetch_add(1, Ordering::AcqRel);
+        result
+    }
+
+    fn http(&self) -> Result<reqwest::Client, IntegrationTokenError> {
+        if let Some(http) = self.http.get() {
+            return Ok(http.clone());
+        }
+        let http = reqwest::Client::builder().build().map_err(|err| {
+            IntegrationTokenError::new(
+                None,
+                "request_failed",
+                format!("Could not build an HTTP client: {err}"),
+            )
+        })?;
+        Ok(self.http.get_or_init(|| http).clone())
     }
 
     fn oidc_token(&self) -> Result<String, IntegrationTokenError> {
@@ -345,12 +395,12 @@ impl Inner {
     /// Mint a token and cache it. The caller holds `mint_lock`.
     async fn mint(&self) -> Result<String, IntegrationTokenError> {
         let oidc_token = self.oidc_token()?;
+        let http = self.http()?;
         let requested_at = Instant::now();
-        let response = self
-            .http
+        let response = http
             .post(self.url())
             .header(ACCEPT, "application/json")
-            .header(AUTHORIZATION, format!("Bearer {oidc_token}"))
+            .bearer_auth(&oidc_token)
             .header(CONTENT_TYPE, "application/json")
             .header(USER_AGENT, format!("raindrop-rust/{}", crate::VERSION))
             .timeout(MINT_TIMEOUT)
@@ -366,7 +416,10 @@ impl Inner {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(api_error(status, &body));
+            let mut err = api_error(status, &body);
+            // Never echo the OIDC token, even if Vercel or a proxy quotes it.
+            err.message = err.message.replace(&oidc_token, "<redacted>");
+            return Err(err);
         }
         let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         let token = parsed

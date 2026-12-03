@@ -151,6 +151,36 @@ async fn later_write_key_call_replaces_the_provider() {
     assert_eq!(authorizations(&server).await, vec!["Bearer rk_static"]);
 }
 
+#[tokio::test]
+async fn a_stalled_provider_is_bounded_by_the_request_timeout() {
+    let server = MockServer::start().await;
+    mount_ok(&server).await;
+    let client = fast_client_builder(&server)
+        .max_attempts(2)
+        .request_timeout(std::time::Duration::from_millis(100))
+        .flush_timeout(std::time::Duration::from_secs(30))
+        .write_key_provider(|| async {
+            std::future::pending::<()>().await;
+            Ok::<_, std::io::Error>(String::new())
+        })
+        .build()
+        .expect("build");
+
+    client.track_ai(event("evt_stall")).await.expect("queued");
+    let started = std::time::Instant::now();
+    let _ = client.close().await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "close took {:?}",
+        started.elapsed()
+    );
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .is_empty());
+}
+
 #[test]
 fn builder_debug_never_shows_the_write_key() {
     let builder = Client::builder().write_key("rk_secret_value");

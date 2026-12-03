@@ -14,12 +14,13 @@ pub type WriteKeyFuture<'a> =
 /// short-lived Vercel resource tokens.
 ///
 /// The SDK asks for a credential before every attempt and keeps nothing
-/// itself, so any caching belongs to the provider. A failure is retried like a
-/// network error. The credential is never logged.
+/// itself, so any caching belongs to the provider. The lookup shares the
+/// attempt's `request_timeout`, and a failure or timeout is retried like a
+/// network error. The credential is never logged, but a provider's error text
+/// is, so keep credentials out of it.
 ///
 /// Implemented for async closures returning `Result<String, E>`, and for
-/// [`vercel::IntegrationToken`](crate::vercel::IntegrationToken) with the
-/// `vercel` feature.
+/// `raindrop::vercel::IntegrationToken` with the `vercel` feature.
 pub trait WriteKeyProvider: Send + Sync + 'static {
     /// Return the credential for the next request.
     fn write_key(&self) -> WriteKeyFuture<'_>;

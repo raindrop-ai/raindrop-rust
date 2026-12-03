@@ -396,7 +396,8 @@ passes (with a warning), and returns `Ok(())`.
 On Vercel, a Raindrop resource from the Marketplace can authenticate with short-lived resource tokens instead of `RAINDROP_WRITE_KEY`; a resource that accepts tokens only has no write key. Enable the `vercel` feature and hand the client an `IntegrationToken` (the Rust counterpart of `getIntegrationToken` in `@vercel/integrations`):
 
 ```toml
-raindrop-ai = { git = "https://github.com/raindrop-ai/raindrop-rust", tag = "v0.0.10", features = ["vercel"] }
+# Follows main until the next tagged release includes the feature.
+raindrop-ai = { git = "https://github.com/raindrop-ai/raindrop-rust", features = ["vercel"] }
 ```
 
 ```rust
@@ -426,7 +427,7 @@ Tokens are minted with that OIDC token (or `VERCEL_OIDC_TOKEN`, which `vercel en
 })
 ```
 
-`write_key_provider` takes any async closure returning `Result<String, E>`, or a `WriteKeyProvider`. The credential is resolved before every request, a failure is retried like a network error, and it is never logged.
+`write_key_provider` takes any async closure returning `Result<String, E>`, or a `WriteKeyProvider`. The credential is resolved before every request within the request timeout, a failure is retried like a network error, and it is never logged (keep credentials out of a provider's error text).
 
 ## Known Limitations
 

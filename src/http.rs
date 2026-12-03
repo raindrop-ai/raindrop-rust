@@ -326,44 +326,47 @@ impl RetryingHttpClient {
                 attempt_timeout = attempt_timeout.min(left);
             }
 
+            // The credential lookup and the POST share this attempt's budget.
+            let attempt_started = Instant::now();
             let write_key = match &self.cfg.credential {
                 Credential::Static(key) => key.clone(),
                 Credential::Provider(provider) => {
-                    let resolved = match remaining() {
-                        Some(left) => {
-                            match tokio::time::timeout(left, provider.write_key()).await {
-                                Ok(resolved) => resolved,
-                                Err(_) => return Err(SendFailure::Unsent),
-                            }
-                        }
-                        None => provider.write_key().await,
-                    };
-                    match resolved {
-                        Ok(key) if !key.trim().is_empty() => key.trim().to_string(),
-                        Ok(_) => {
+                    match tokio::time::timeout(attempt_timeout, provider.write_key()).await {
+                        Ok(Ok(key)) if !key.trim().is_empty() => key.trim().to_string(),
+                        Ok(Ok(_)) => {
                             last_err = Some(Error::Credential(
                                 "write key provider returned an empty credential".into(),
                             ));
                             continue;
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             last_err = Some(Error::Credential(err.to_string()));
+                            continue;
+                        }
+                        Err(_) => {
+                            if remaining() == Some(Duration::ZERO) {
+                                return Err(SendFailure::Unsent);
+                            }
+                            last_err =
+                                Some(Error::Credential("write key provider timed out".into()));
                             continue;
                         }
                     }
                 }
             };
-            if let Some(left) = remaining() {
-                if left.is_zero() {
+            let attempt_timeout = attempt_timeout.saturating_sub(attempt_started.elapsed());
+            if attempt_timeout.is_zero() {
+                if remaining() == Some(Duration::ZERO) {
                     return Err(SendFailure::Unsent);
                 }
-                attempt_timeout = attempt_timeout.min(left);
+                last_err = Some(Error::Credential("write key provider timed out".into()));
+                continue;
             }
 
             let mut req = self
                 .http
                 .post(&url)
-                .header("Authorization", format!("Bearer {}", write_key))
+                .bearer_auth(&write_key)
                 .header("Content-Type", "application/json")
                 .timeout(attempt_timeout)
                 .body(payload.clone());
@@ -437,7 +440,7 @@ impl RetryingHttpClient {
                 .body(payload)
                 .timeout(LOCAL_MIRROR_TIMEOUT);
             if let Some(write_key) = &write_key {
-                req = req.header("Authorization", format!("Bearer {}", write_key));
+                req = req.bearer_auth(write_key);
             }
             if let Some(project_id) = &project_id {
                 req = req.header(crate::project_id::PROJECT_ID_HEADER, project_id.as_str());
