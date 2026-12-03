@@ -416,6 +416,7 @@ tokens.observe_headers(req.headers());
 Tokens are minted with that OIDC token (or `VERCEL_OIDC_TOKEN`, which `vercel env pull` writes for local runs) and cached in memory until shortly before they expire. To fall back to the write key while Vercel can't issue a token for your team, pass a closure instead:
 
 ```rust
+.project_id(std::env::var("RAINDROP_PROJECT_ID").unwrap_or_default())
 .write_key_provider(move || {
     let tokens = tokens.clone();
     async move {
@@ -426,6 +427,8 @@ Tokens are minted with that OIDC token (or `VERCEL_OIDC_TOKEN`, which `vercel en
     }
 })
 ```
+
+Set `project_id` too: a token already names the resource's project, but the write key doesn't, so without it those events go to your organization's default project.
 
 `write_key_provider` takes any async closure returning `Result<String, E>`, or a `WriteKeyProvider`. The credential is resolved before every request within the request timeout, a failure is retried like a network error, and it is never logged (keep credentials out of a provider's error text).
 
