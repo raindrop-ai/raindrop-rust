@@ -397,7 +397,7 @@ On Vercel, a Raindrop resource from the Marketplace can authenticate with short-
 
 ```toml
 # Follows main until the next tagged release includes the feature.
-raindrop-ai = { git = "https://github.com/raindrop-ai/raindrop-rust", features = ["vercel"] }
+raindrop-ai = { git = "https://github.com/raindrop-ai/raindrop-rust", tag = "v0.0.11", features = ["vercel"] }
 ```
 
 ```rust
