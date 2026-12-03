@@ -16,7 +16,8 @@ pub type WriteKeyFuture<'a> =
 /// The SDK asks for a credential before every attempt and keeps nothing
 /// itself, so any caching belongs to the provider. The lookup shares the
 /// attempt's `request_timeout`, and a failure or timeout is retried like a
-/// network error. The credential is never logged, but a provider's error text
+/// network error. The timeout can only interrupt a provider that yields, so
+/// don't block the thread inside one (use `tokio::task::spawn_blocking`). The credential is never logged, but a provider's error text
 /// is, so keep credentials out of it.
 ///
 /// Implemented for async closures returning `Result<String, E>`, and for

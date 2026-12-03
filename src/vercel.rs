@@ -255,8 +255,14 @@ impl IntegrationToken {
         // A mint finished while this caller waited: share its result, success
         // or failure, like concurrent callers of `getIntegrationToken`.
         if self.inner.mints.load(Ordering::Acquire) != seen {
-            if let Some(result) = lock(&self.inner.last_mint).clone() {
-                return result;
+            match lock(&self.inner.last_mint).clone() {
+                Some(Err(err)) => return Err(err),
+                // Unless the token expired while this caller was suspended.
+                Some(Ok(token)) => match self.inner.cached() {
+                    Some(c) if c.token == token && c.expires_at <= Instant::now() => {}
+                    _ => return Ok(token),
+                },
+                None => {}
             }
         }
         if let Some(cached) = self.inner.cached() {
@@ -274,10 +280,11 @@ impl IntegrationToken {
         if self.inner.refreshing.swap(true, Ordering::AcqRel) {
             return;
         }
-        let inner = Arc::clone(&self.inner);
+        // Clears the flag even if the task is dropped, before or after its
+        // first poll, or panics.
+        let refreshing = RefreshingGuard(Arc::clone(&self.inner));
         runtime.spawn(async move {
-            // Clears the flag even if the task is dropped or panics.
-            let _refreshing = RefreshingGuard(&inner.refreshing);
+            let inner = &refreshing.0;
             let _mint = inner.mint_lock.lock().await;
             let fresh = inner.cached().is_some_and(|c| {
                 c.expires_at.saturating_duration_since(Instant::now())
@@ -295,11 +302,11 @@ impl IntegrationToken {
     }
 }
 
-struct RefreshingGuard<'a>(&'a AtomicBool);
+struct RefreshingGuard(Arc<Inner>);
 
-impl Drop for RefreshingGuard<'_> {
+impl Drop for RefreshingGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.refreshing.store(false, Ordering::Release);
     }
 }
 
@@ -337,13 +344,19 @@ impl Inner {
         Ok(self.http.get_or_init(|| http).clone())
     }
 
-    fn oidc_token(&self) -> Result<String, IntegrationTokenError> {
+    async fn oidc_token(&self) -> Result<String, IntegrationTokenError> {
         if let Some(token) = lock(&self.oidc_token).clone() {
             return Ok(token);
         }
         if let Ok(path) = std::env::var("VERCEL_OIDC_TOKEN_FILE") {
             if !path.is_empty() {
-                let token = std::fs::read_to_string(&path).map_err(|err| {
+                // Off the runtime thread, so a stalled filesystem can't block
+                // the caller's timeout.
+                let file = path.clone();
+                let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(file))
+                    .await
+                    .unwrap_or_else(|err| Err(std::io::Error::other(err)));
+                let token = read.map_err(|err| {
                     IntegrationTokenError::new(
                         None,
                         "missing_oidc_token",
@@ -394,7 +407,7 @@ impl Inner {
 
     /// Mint a token and cache it. The caller holds `mint_lock`.
     async fn mint(&self) -> Result<String, IntegrationTokenError> {
-        let oidc_token = self.oidc_token()?;
+        let oidc_token = self.oidc_token().await?;
         let http = self.http()?;
         let requested_at = Instant::now();
         let response = http
@@ -418,6 +431,7 @@ impl Inner {
         if !status.is_success() {
             let mut err = api_error(status, &body);
             // Never echo the OIDC token, even if Vercel or a proxy quotes it.
+            err.code = err.code.replace(&oidc_token, "<redacted>");
             err.message = err.message.replace(&oidc_token, "<redacted>");
             return Err(err);
         }

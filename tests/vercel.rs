@@ -257,12 +257,12 @@ async fn error_messages_never_echo_the_oidc_token() {
     Mock::given(method("POST"))
         .and(path(MINT_PATH))
         .respond_with(ResponseTemplate::new(401).set_body_json(json!({
-            "error": { "code": "forbidden", "message": "token oidc-abc is not a deployment token" }
+            "error": { "code": "bad_oidc-abc", "message": "token oidc-abc is not a deployment token" }
         })))
         .mount(&server)
         .await;
     let err = tokens(&server).token().await.unwrap_err();
-    assert_eq!(err.code(), "forbidden");
+    assert_eq!(err.code(), "bad_<redacted>");
     assert_eq!(err.message(), "token <redacted> is not a deployment token");
     assert!(!format!("{err} {err:?}").contains("oidc-abc"));
 }
